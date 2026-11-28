@@ -7,6 +7,9 @@
   <img alt="platform" src="https://img.shields.io/badge/windows%20%7C%20linux-0D1117?style=for-the-badge&labelColor=D90429">
   <img alt="license" src="https://img.shields.io/badge/licencia-MIT-0D1117?style=for-the-badge&labelColor=D90429">
 </p>
+<p align="center">
+  <a href="https://github.com/dmmartin-asr/sentinel-audit/actions/workflows/tests.yml"><img alt="tests" src="https://github.com/dmmartin-asr/sentinel-audit/actions/workflows/tests.yml/badge.svg"></a>
+</p>
 
 <p align="center"><b>Herramienta CLI de auditoría básica de seguridad para Windows y Linux.</b><br>
 Resumen interactivo en terminal e informes ejecutivos en Word (.docx) y PDF con marca personalizable.</p>
@@ -136,17 +139,31 @@ Cualquier valor inválido se sustituye por el valor por defecto: un `config.json
 
 > ⚠️ Usa sentinel-audit solo en equipos propios o con **autorización expresa** de su responsable.
 
+## ■ Tests
+
+Más de 100 tests con `pytest` comprueban la lógica de cada módulo con datos simulados (los resultados no dependen del equipo), las protecciones de seguridad de la configuración y la validez de los informes Word y PDF.
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+En cada `push`, **GitHub Actions** los ejecuta automáticamente en **Windows y Linux** con Python 3.10 y la versión más reciente.
+
 ## ■ Estructura
 
 ```text
 sentinel-audit/
-├── main.py            # Interfaz: cabecera HUD, menú, opciones 1-4
-├── config.json        # Marca por defecto
-├── requirements.txt
+├── main.py              # Interfaz: cabecera HUD, menú, opciones 1-4
+├── config.json          # Marca por defecto
+├── requirements.txt     # Dependencias de la herramienta
+├── requirements-dev.txt # + pytest
 ├── core/
-│   ├── auditor.py     # Motor de auditoría (solo datos, sin presentación)
-│   └── reporter.py    # Generación de Word y PDF
-└── reports/           # Informes generados (ignorada por git)
+│   ├── auditor.py       # Motor de auditoría (solo datos, sin presentación)
+│   └── reporter.py      # Generación de Word y PDF
+├── tests/               # Tests con pytest
+├── .github/workflows/   # Integración continua (GitHub Actions)
+└── reports/             # Informes generados (ignorada por git)
 ```
 
 ## ■ Hoja de ruta
@@ -157,7 +174,7 @@ sentinel-audit/
 - [x] Hito 4: personalización, revisión de seguridad y pulido final
 - [x] v1.1: estado del cortafuegos y del antivirus
 - [x] v1.2: actualizaciones pendientes del sistema
-- [ ] Tests automáticos con `pytest`
+- [x] Tests automáticos con `pytest` e integración continua en Windows y Linux
 
 ## ■ Licencia
 
