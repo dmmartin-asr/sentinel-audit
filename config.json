@@ -1,0 +1,17 @@
+{
+  "brand": {
+    "badge": "DMM",
+    "author": "dmmartin",
+    "entity": "dmmartin"
+  },
+  "theme": {
+    "background": "#0D1117",
+    "accent": "#D90429"
+  },
+  "report": {
+    "output_dir": "reports"
+  },
+  "audit": {
+    "sensitive_ports": [21, 22, 23, 445, 3389]
+  }
+}

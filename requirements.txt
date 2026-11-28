@@ -1,0 +1,11 @@
+# Rangos acotados: aceptan parches de seguridad, pero no saltos de versión
+# mayor que podrían romper la herramienta sin avisar.
+
+# Interfaz de terminal (colores, tablas, paneles)
+rich>=13.7,<16
+# Información del sistema multiplataforma
+psutil>=5.9,<8
+# Informe Word .docx
+python-docx>=1.1,<2
+# Informe PDF, Python puro (tablas con estilo desde 2.7.6)
+fpdf2>=2.7.6,<3
