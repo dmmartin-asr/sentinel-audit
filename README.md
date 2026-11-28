@@ -2,7 +2,7 @@
 
 <p align="center">
   <img alt="author" src="https://img.shields.io/badge/dmmartin-%2F%2F%20sentinel--audit-D90429?style=for-the-badge&labelColor=0D1117">
-  <img alt="version" src="https://img.shields.io/badge/versi%C3%B3n-1.0.0-0D1117?style=for-the-badge&labelColor=D90429">
+  <img alt="version" src="https://img.shields.io/badge/versi%C3%B3n-1.1.0-0D1117?style=for-the-badge&labelColor=D90429">
   <img alt="python" src="https://img.shields.io/badge/python-3.10%2B-0D1117?style=for-the-badge&labelColor=D90429">
   <img alt="platform" src="https://img.shields.io/badge/windows%20%7C%20linux-0D1117?style=for-the-badge&labelColor=D90429">
   <img alt="license" src="https://img.shields.io/badge/licencia-MIT-0D1117?style=for-the-badge&labelColor=D90429">
@@ -14,7 +14,7 @@ Resumen interactivo en terminal e informes ejecutivos en Word (.docx) y PDF con 
 ```text
 ┏━ SENTINEL // HUD ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃  dmmartin  //  sentinel-audit                            ┏━━━━━━━┓  ┃
-┃  Auditoría básica de seguridad · v1.0.0                  ┃  DMM  ┃  ┃
+┃  Auditoría básica de seguridad · v1.1.0                  ┃  DMM  ┃  ┃
 ┃                                                          ┗━━━━━━━┛  ┃
 ┃  ● SO Windows 11   ENTIDAD dmmartin   FECHA 28/11/2026 18:40        ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
@@ -36,6 +36,7 @@ Resumen interactivo en terminal e informes ejecutivos en Word (.docx) y PDF con 
 | **Red** | Interfaces activas, IPv4, IPv6 y MAC | IP pública directa o 169.254.x.x (sin DHCP) |
 | **Puertos** | TCP en escucha y UDP de servicios conocidos, con su proceso | Puertos sensibles (21, 22, 23, 445, 3389) según su exposición |
 | **Usuarios** | Sesiones activas y su origen | Sesiones remotas |
+| **Protección** | Cortafuegos (perfiles de Windows, ufw, firewalld, nftables) y antivirus (Centro de seguridad de Windows, ClamAV y otros en Linux) | Cortafuegos o antivirus desactivados, firmas desactualizadas |
 
 Cada hallazgo se clasifica y lleva **una recomendación concreta**:
 
@@ -124,7 +125,8 @@ Cualquier valor inválido se sustituye por el valor por defecto: un `config.json
 
 ## ■ Seguridad y privacidad
 
-- **Solo lectura**: no modifica el sistema, no abre conexiones de red y no ejecuta comandos externos.
+- **Solo lectura**: no modifica el sistema ni abre conexiones de red.
+- **Consultas externas mínimas y seguras**: solo `Get-CimInstance` (Windows) y `systemctl is-active` (Linux), con argumentos fijos, sin shell, con ruta absoluta a PowerShell y con tiempo máximo.
 - **Informes fuera del repo**: `reports/`, `*.docx`, `*.pdf` y `config.local.json` están en `.gitignore`.
 - **Configuración validada**: `json.load` (nunca `eval`), carpeta de salida confinada al proyecto (sin `../` ni rutas absolutas).
 - **Datos del sistema tratados como no confiables**: nombres de procesos, interfaces y usuarios se muestran sin interpretar *markup* y se limpian de caracteres de control antes de escribirlos en Word/PDF.
@@ -152,6 +154,9 @@ sentinel-audit/
 - [x] Hito 2: motor de auditoría (`core/auditor.py`)
 - [x] Hito 3: informes Word y PDF (`core/reporter.py`)
 - [x] Hito 4: personalización, revisión de seguridad y pulido final
+- [x] v1.1: estado del cortafuegos y del antivirus
+- [ ] Actualizaciones pendientes del sistema
+- [ ] Tests automáticos con `pytest`
 
 ## ■ Licencia
 
