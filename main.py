@@ -50,7 +50,7 @@ from core.reporter import generate_reports
 #  Constantes
 # ════════════════════════════════════════════════════════════════════
 APP_NAME = "sentinel-audit"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"              # marca por defecto (se sube a GitHub)
@@ -340,6 +340,13 @@ GUIDE_MODULES = [
         "acceso no autorizado.",
     ),
     (
+        "Cortafuegos y antivirus",
+        "Si el cortafuegos (el «portero» que decide qué conexiones entran) y el antivirus "
+        "están encendidos, y si el antivirus tiene sus firmas al día.",
+        "Son las dos defensas básicas de cualquier equipo. Un antivirus sin actualizar no "
+        "reconoce las amenazas nuevas, y sin cortafuegos cualquier puerta abierta queda a la vista.",
+    ),
+    (
         "Informe Word / PDF",
         "Un documento con todos los resultados y una recomendación por cada hallazgo.",
         "Sirve para entregarlo a un responsable o cliente, o para comparar el estado del "
@@ -448,6 +455,12 @@ def data_table(*headers: str) -> Table:
     for header in headers:
         table.add_column(header)
     return table
+
+
+def protection_state(active: bool | None) -> Text:
+    if active is None:
+        return Text("? Desconocido", style="muted")
+    return Text("● Activo", style="strong") if active else Text(" ✖ INACTIVO ", style="sev.critical")
 
 
 def usage_bar(percent: float, warn: float, width: int = 24) -> Text:
@@ -577,6 +590,22 @@ def render_audit(console: Console, result: AuditResult) -> None:
         console.print(table)
     else:
         console.print(T("Sin sesiones detectadas.", "muted"))
+
+    # ── Cortafuegos y antivirus ──────────────────────────────
+    section(console, "CORTAFUEGOS Y ANTIVIRUS")
+    if result.protection:
+        table = data_table("COMPONENTE", "PRODUCTO / PERFIL", "ESTADO", "DETALLE")
+        table.columns[2].no_wrap = True
+        for p in result.protection:
+            table.add_row(
+                T(p["component"], "muted"),
+                T(p["name"], "strong"),
+                protection_state(p["active"]),
+                T(p["detail"], "soft"),
+            )
+        console.print(table)
+    else:
+        console.print(T("Sin datos de protección para este sistema.", "muted"))
 
     render_findings(console, result)
 

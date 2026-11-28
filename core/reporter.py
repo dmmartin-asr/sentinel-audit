@@ -156,6 +156,21 @@ def rows_users(result: AuditResult) -> list[tuple[str, str, str, str]]:
     ]
 
 
+def rows_protection(result: AuditResult, styles: dict) -> list[list]:
+    """Componente | Producto / perfil | Estado (celda coloreada) | Detalle."""
+    rows = []
+    for p in result.protection:
+        if p["active"] is None:
+            label, fg, fill = "DESCONOCIDO", SOFT, styles[INFO][2]
+        elif p["active"]:
+            label, fg, fill = "ACTIVO", "FFFFFF", styles[OK][2]
+        else:
+            label, fg, fill = "INACTIVO", "FFFFFF", styles[CRITICAL][2]
+        rows.append([p["component"], Cell(p["name"], bold=True),
+                     Cell(label, bold=True, color=fg, fill=fill, center=True), p["detail"] or "—"])
+    return rows
+
+
 def summary_sentence(result: AuditResult) -> str:
     c = result.counts()
     attention = c[CRITICAL] + c[WARNING]
@@ -466,6 +481,10 @@ def build_docx(result: AuditResult, cfg: dict, path: Path, version: str) -> None
     _docx_table(doc, ["Usuario", "Terminal", "Origen", "Desde"], [list(r) for r in rows_users(result)],
                 [4.5, 3.5, 4.5, 4.5], bg, accent)
 
+    _docx_heading(doc, "Detalle técnico · Cortafuegos y antivirus", accent, bg)
+    _docx_table(doc, ["Componente", "Producto / perfil", "Estado", "Detalle"], rows_protection(result, styles),
+                [3, 6.5, 2.7, 4.8], bg, accent)
+
     if result.errors:
         _docx_heading(doc, "Módulos con errores", accent, bg)
         for err in result.errors:
@@ -731,6 +750,10 @@ def build_pdf(result: AuditResult, cfg: dict, path: Path, version: str) -> None:
 
     _pdf_heading(pdf, "Detalle técnico · Usuarios con sesión")
     _pdf_table(pdf, ["Usuario", "Terminal", "Origen", "Desde"], [list(r) for r in rows_users(result)], [28, 20, 26, 26])
+
+    _pdf_heading(pdf, "Detalle técnico · Cortafuegos y antivirus")
+    _pdf_table(pdf, ["Componente", "Producto / perfil", "Estado", "Detalle"], rows_protection(result, styles),
+               [18, 38, 16, 28])
 
     if result.errors:
         _pdf_heading(pdf, "Módulos con errores")

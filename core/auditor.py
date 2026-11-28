@@ -3,22 +3,30 @@ core/auditor.py · Motor de auditoría de sentinel-audit.
 
 Solo LEE información del sistema: no modifica, borra ni envía nada.
 Devuelve datos "puros" (dataclasses y diccionarios), sin colores ni
-formato. Quien los presenta es main.py (pantalla) y, en el Hito 3,
-core/reporter.py (Word y PDF). Así el mismo motor sirve para todo.
+formato. Quien los presenta es main.py (pantalla) y core/reporter.py
+(Word y PDF). Así el mismo motor sirve para todo.
 
 Compatible con Windows y Linux (psutil, platform, socket, datetime).
+Las únicas consultas externas son de solo lectura y con argumentos fijos
+(PowerShell Get-CimInstance en Windows, systemctl is-active en Linux).
 """
 
 from __future__ import annotations
 
 import ctypes
 import ipaddress
+import json
 import os
 import platform
+import re
+import shutil
 import socket
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 
 import psutil
@@ -124,6 +132,7 @@ class AuditResult:
     interfaces: list[dict] = field(default_factory=list)
     ports: list[dict] = field(default_factory=list)
     users: list[dict] = field(default_factory=list)
+    protection: list[dict] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -504,6 +513,246 @@ def check_users(result: AuditResult) -> None:
 
 
 # ════════════════════════════════════════════════════════════════════
+#  Módulo 6 · Cortafuegos y antivirus
+# ════════════════════════════════════════════════════════════════════
+def run_readonly(args: list[str], timeout: float = 15) -> tuple[int, str] | None:
+    """Ejecuta una consulta del sistema de forma segura.
+
+    · Lista de argumentos fija, SIN shell (nada de shell=True): ningún dato
+      externo puede «inyectar» comandos.
+    · Con tiempo máximo: si se cuelga, se abandona y la auditoría sigue.
+    """
+    try:
+        done = subprocess.run(
+            args, capture_output=True, timeout=timeout, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # sin ventana en Windows
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.returncode, done.stdout.decode("utf-8", errors="replace")
+
+
+def protection_row(component: str, name: str, active: bool | None, detail: str = "") -> dict:
+    return {"component": component, "name": name, "active": active, "detail": detail}
+
+
+# ── Windows ─────────────────────────────────────────────────────────
+# (clave local, clave de directiva de grupo, nombre en castellano)
+WIN_FW_PROFILES = (
+    ("DomainProfile", "DomainProfile", "Dominio"),
+    ("StandardProfile", "PrivateProfile", "Privado"),
+    ("PublicProfile", "PublicProfile", "Público"),
+)
+WIN_FW_LOCAL = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+WIN_FW_POLICY = r"SOFTWARE\Policies\Microsoft\WindowsFirewall"
+
+# Ruta absoluta: no dependemos del PATH, que alguien podría manipular para
+# que «powershell» apunte a otro programa.
+POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+SECURITY_CENTER_QUERY = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$ErrorActionPreference='Stop';"
+    "$ns='root/SecurityCenter2';"
+    "@{av=@(Get-CimInstance -Namespace $ns -ClassName AntiVirusProduct | Select-Object displayName,productState);"
+    "fw=@(Get-CimInstance -Namespace $ns -ClassName FirewallProduct | Select-Object displayName,productState)}"
+    " | ConvertTo-Json -Depth 3 -Compress"
+)
+
+
+def _reg_dword(path: str, name: str) -> int | None:
+    import winreg  # solo existe en Windows
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return int(value)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def windows_firewall_profiles() -> dict[str, bool | None]:
+    """Estado del Firewall de Windows por perfil, leído del registro.
+    Si hay una directiva de grupo (GPO), esa es la que manda."""
+    profiles = {}
+    for local_key, policy_key, label in WIN_FW_PROFILES:
+        value = _reg_dword(f"{WIN_FW_POLICY}\\{policy_key}", "EnableFirewall")
+        if value is None:
+            value = _reg_dword(f"{WIN_FW_LOCAL}\\{local_key}", "EnableFirewall")
+        profiles[label] = None if value is None else bool(value)
+    return profiles
+
+
+def decode_product_state(state: int) -> tuple[bool, bool]:
+    """productState del Centro de seguridad -> (activo, firmas al día).
+
+    Ejemplo: 0x061100 -> el dígito 1 de 0x06[1]100 indica activo y el 0 de
+    0x0611[0]0 indica firmas al día. 0x060100 sería Defender desactivado.
+    """
+    enabled = ((state >> 12) & 0xF) == 1
+    up_to_date = ((state >> 4) & 0xF) == 0
+    return enabled, up_to_date
+
+
+def _as_list(value: object) -> list[dict]:
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, dict)]
+    return [value] if isinstance(value, dict) else []
+
+
+def security_center_products() -> dict[str, list[dict]] | None:
+    """Antivirus y cortafuegos registrados en el Centro de seguridad de Windows.
+    None si no se puede consultar (p. ej. Windows Server no lo tiene)."""
+    if not POWERSHELL.is_file():
+        return None
+    res = run_readonly([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command", SECURITY_CENTER_QUERY])
+    if not res or res[0] != 0:
+        return None
+    try:
+        data = json.loads(res[1].strip().lstrip("\ufeff") or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    products: dict[str, list[dict]] = {"av": [], "fw": []}
+    for key in products:
+        for item in _as_list(data.get(key)):
+            try:
+                enabled, up_to_date = decode_product_state(int(item.get("productState", 0)))
+            except (TypeError, ValueError):
+                continue
+            products[key].append({"name": str(item.get("displayName") or "Desconocido"),
+                                  "enabled": enabled, "up_to_date": up_to_date})
+    return products
+
+
+def _protection_windows(result: AuditResult) -> None:
+    profiles = windows_firewall_profiles()
+    center = security_center_products()
+
+    # ── Cortafuegos ──
+    for label, on in profiles.items():
+        result.protection.append(protection_row(
+            "Cortafuegos", f"Firewall de Windows · perfil {label}", on,
+            "" if on is not None else "No se pudo leer el estado"))
+    third_party = center["fw"] if center else []
+    for p in third_party:
+        result.protection.append(protection_row("Cortafuegos", p["name"], p["enabled"], "Producto de terceros"))
+
+    off = [label for label, on in profiles.items() if on is False]
+    known = [on for on in profiles.values() if on is not None]
+    active_third = [p["name"] for p in third_party if p["enabled"]]
+    if not known and not third_party:
+        result.add(INFO, "Protección", "No se pudo determinar el estado del cortafuegos",
+                   "El registro no devolvió datos.",
+                   "Compruébalo en Seguridad de Windows → Firewall y protección de red.")
+    elif not off:
+        result.add(OK, "Protección", "Cortafuegos de Windows activo en todos los perfiles",
+                   "Dominio, Privado y Público protegidos.")
+    elif active_third:
+        result.add(INFO, "Protección", f"Firewall de Windows desactivado ({', '.join(off)})",
+                   f"Hay un cortafuegos de terceros activo: {', '.join(active_third)}.",
+                   "Es normal cuando otro producto gestiona el cortafuegos. Verifica que esté actualizado.")
+    else:
+        result.add(CRITICAL, "Protección", f"Cortafuegos desactivado en perfil {', '.join(off)}",
+                   "Sin cortafuegos, cualquier servicio en escucha queda expuesto a la red.",
+                   "Actívalo en Seguridad de Windows → Firewall y protección de red, o como administrador con: "
+                   "netsh advfirewall set allprofiles state on")
+
+    # ── Antivirus ──
+    if center is None:
+        result.add(INFO, "Protección", "No se pudo consultar el antivirus",
+                   "El Centro de seguridad de Windows no respondió (no existe en Windows Server).",
+                   "Compruébalo en PowerShell con: Get-MpComputerStatus")
+        return
+    for p in center["av"]:
+        detail = ("Firmas al día" if p["up_to_date"] else "Firmas desactualizadas") if p["enabled"] else "Desactivado"
+        result.protection.append(protection_row("Antivirus", p["name"], p["enabled"], detail))
+
+    active = [p for p in center["av"] if p["enabled"]]
+    if not active:
+        result.add(CRITICAL, "Protección", "Ningún antivirus activo",
+                   "No hay protección en tiempo real contra malware.",
+                   "Activa Microsoft Defender en Seguridad de Windows → Protección antivirus y contra amenazas, "
+                   "o instala un antivirus de confianza.")
+    elif any(not p["up_to_date"] for p in active):
+        outdated = ", ".join(p["name"] for p in active if not p["up_to_date"])
+        result.add(WARNING, "Protección", "Firmas del antivirus desactualizadas", f"Afecta a: {outdated}.",
+                   "Actualiza las definiciones: Seguridad de Windows → Actualizaciones de protección → "
+                   "Buscar actualizaciones. Sin firmas nuevas no detecta las amenazas recientes.")
+    else:
+        result.add(OK, "Protección", "Antivirus activo y actualizado",
+                   ", ".join(p["name"] for p in active) + ".")
+
+
+# ── Linux ───────────────────────────────────────────────────────────
+# Procesos de antivirus/EDR conocidos en Linux: nombre del proceso -> producto
+LINUX_AV_PROCESSES = {
+    "clamd": "ClamAV",
+    "freshclam": "ClamAV (actualizador de firmas)",
+    "wdavdaemon": "Microsoft Defender for Endpoint",
+    "falcon-sensor": "CrowdStrike Falcon",
+    "savd": "Sophos",
+    "esets_daemon": "ESET",
+}
+
+
+def linux_firewalls() -> list[tuple[str, bool]]:
+    found: list[tuple[str, bool]] = []
+    # ufw guarda su estado en un fichero legible sin root
+    try:
+        conf = Path("/etc/ufw/ufw.conf").read_text(encoding="utf-8", errors="replace")
+        found.append(("ufw", bool(re.search(r"^\s*ENABLED\s*=\s*yes", conf, re.M | re.I))))
+    except OSError:
+        pass
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        for unit in ("firewalld", "nftables"):
+            res = run_readonly([systemctl, "is-active", unit], timeout=5)
+            if res and res[1].strip() == "active":
+                found.append((unit, True))
+    return found
+
+
+def _protection_linux(result: AuditResult) -> None:
+    firewalls = linux_firewalls()
+    for name, on in firewalls:
+        result.protection.append(protection_row("Cortafuegos", name, on))
+    if any(on for _, on in firewalls):
+        result.add(OK, "Protección", "Cortafuegos activo",
+                   ", ".join(n for n, on in firewalls if on) + ".")
+    elif firewalls:
+        result.add(CRITICAL, "Protección", "Cortafuegos instalado pero inactivo",
+                   f"Detectado: {', '.join(n for n, _ in firewalls)}.",
+                   "Actívalo. Con ufw: «sudo ufw allow ssh» (si administras en remoto) y después «sudo ufw enable».")
+    else:
+        result.add(WARNING, "Protección", "No se detectó ningún cortafuegos activo",
+                   "Se revisaron ufw, firewalld y nftables. Reglas iptables manuales no se pueden verificar sin root.",
+                   "Instala y activa ufw (Debian/Ubuntu) o firewalld (RHEL/Fedora).")
+
+    running = sorted({label for proc in psutil.process_iter(["name"])
+                      if (label := LINUX_AV_PROCESSES.get((proc.info.get("name") or "").lower()))})
+    for label in running:
+        result.protection.append(protection_row("Antivirus", label, True))
+    if running:
+        result.add(OK, "Protección", "Antivirus en ejecución", ", ".join(running) + ".")
+    else:
+        result.add(INFO, "Protección", "No se detectó antivirus",
+                   "No hay procesos de ClamAV ni de otros antivirus conocidos.",
+                   "En un equipo personal Linux no siempre es necesario; en servidores de ficheros o de correo "
+                   "valora instalar ClamAV.")
+
+
+def check_protection(result: AuditResult) -> None:
+    if os.name == "nt":
+        _protection_windows(result)
+    elif sys.platform.startswith("linux"):
+        _protection_linux(result)
+    else:
+        result.add(INFO, "Protección", "Comprobación no disponible en este sistema",
+                   f"{platform.system()} todavía no está soportado para cortafuegos/antivirus.")
+
+
+# ════════════════════════════════════════════════════════════════════
 #  Orquestador
 # ════════════════════════════════════════════════════════════════════
 def run_audit(
@@ -520,6 +769,7 @@ def run_audit(
         ("interfaces de red", lambda: check_network(result)),
         ("puertos en escucha", lambda: check_ports(result, sensitive_ports)),
         ("usuarios con sesión", lambda: check_users(result)),
+        ("cortafuegos y antivirus", lambda: check_protection(result)),
     ]
     for label, step in steps:
         if progress:
