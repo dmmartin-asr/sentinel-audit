@@ -1,0 +1,3 @@
+# Dependencias solo para desarrollo (tests). Incluye las de la herramienta.
+-r requirements.txt
+pytest>=8,<10
