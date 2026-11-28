@@ -27,7 +27,16 @@ from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from fpdf.fonts import FontFace
 
-from core.auditor import CRITICAL, INFO, OK, WARNING, AuditResult, human_bytes
+from core.auditor import (
+    CRITICAL,
+    INFO,
+    MAX_LISTED_UPDATES,
+    OK,
+    WARNING,
+    AuditResult,
+    human_bytes,
+    updates_summary,
+)
 
 APP_NAME = "sentinel-audit"
 
@@ -168,6 +177,17 @@ def rows_protection(result: AuditResult, styles: dict) -> list[list]:
             label, fg, fill = "INACTIVO", "FFFFFF", styles[CRITICAL][2]
         rows.append([p["component"], Cell(p["name"], bold=True),
                      Cell(label, bold=True, color=fg, fill=fill, center=True), p["detail"] or "—"])
+    return rows
+
+
+def rows_pending_updates(result: AuditResult, accent: str) -> list[list]:
+    pending = result.updates.get("pending", []) if result.updates else []
+    rows: list[list] = []
+    for u in pending[:MAX_LISTED_UPDATES]:
+        urgent = u["kind"] in ("Crítica", "Seguridad")
+        rows.append([u["title"], Cell(u["kind"], bold=urgent, color=accent if urgent else SOFT)])
+    if len(pending) > MAX_LISTED_UPDATES:
+        rows.append([Cell(f"… y {len(pending) - MAX_LISTED_UPDATES} más", color=MUTED), ""])
     return rows
 
 
@@ -485,6 +505,13 @@ def build_docx(result: AuditResult, cfg: dict, path: Path, version: str) -> None
     _docx_table(doc, ["Componente", "Producto / perfil", "Estado", "Detalle"], rows_protection(result, styles),
                 [3, 6.5, 2.7, 4.8], bg, accent)
 
+    _docx_heading(doc, "Detalle técnico · Actualizaciones", accent, bg)
+    _docx_table(doc, None, [[Cell(k, bold=True, color=SOFT, fill=ZEBRA), v] for k, v in updates_summary(result.updates)],
+                [5, 12], bg, accent)
+    pending_rows = rows_pending_updates(result, accent)
+    if pending_rows:
+        _docx_table(doc, ["Actualización pendiente", "Tipo"], pending_rows, [14, 3], bg, accent)
+
     if result.errors:
         _docx_heading(doc, "Módulos con errores", accent, bg)
         for err in result.errors:
@@ -754,6 +781,12 @@ def build_pdf(result: AuditResult, cfg: dict, path: Path, version: str) -> None:
     _pdf_heading(pdf, "Detalle técnico · Cortafuegos y antivirus")
     _pdf_table(pdf, ["Componente", "Producto / perfil", "Estado", "Detalle"], rows_protection(result, styles),
                [18, 38, 16, 28])
+
+    _pdf_heading(pdf, "Detalle técnico · Actualizaciones")
+    _pdf_table(pdf, None, [[Cell(k, bold=True, color=SOFT), v] for k, v in updates_summary(result.updates)], [32, 68])
+    pending_rows = rows_pending_updates(result, accent)
+    if pending_rows:
+        _pdf_table(pdf, ["Actualización pendiente", "Tipo"], pending_rows, [82, 18])
 
     if result.errors:
         _pdf_heading(pdf, "Módulos con errores")

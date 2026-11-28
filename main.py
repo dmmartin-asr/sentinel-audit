@@ -36,6 +36,7 @@ from core.auditor import (
     CRITICAL,
     DISK_WARN,
     INFO,
+    MAX_LISTED_UPDATES,
     OK,
     PORT_INFO,
     RAM_WARN,
@@ -43,6 +44,7 @@ from core.auditor import (
     AuditResult,
     human_bytes,
     run_audit,
+    updates_summary,
 )
 from core.reporter import generate_reports
 
@@ -50,7 +52,7 @@ from core.reporter import generate_reports
 #  Constantes
 # ════════════════════════════════════════════════════════════════════
 APP_NAME = "sentinel-audit"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"              # marca por defecto (se sube a GitHub)
@@ -347,6 +349,13 @@ GUIDE_MODULES = [
         "reconoce las amenazas nuevas, y sin cortafuegos cualquier puerta abierta queda a la vista.",
     ),
     (
+        "Actualizaciones",
+        "Si quedan parches del sistema por instalar, cuándo se instaló el último y si falta "
+        "un reinicio para terminar de aplicarlos.",
+        "La mayoría de ataques aprovechan fallos ya conocidos y corregidos. Un equipo sin "
+        "actualizar es como una puerta con una cerradura cuya llave ya circula por Internet.",
+    ),
+    (
         "Informe Word / PDF",
         "Un documento con todos los resultados y una recomendación por cada hallazgo.",
         "Sirve para entregarlo a un responsable o cliente, o para comparar el estado del "
@@ -606,6 +615,31 @@ def render_audit(console: Console, result: AuditResult) -> None:
         console.print(table)
     else:
         console.print(T("Sin datos de protección para este sistema.", "muted"))
+
+    # ── Actualizaciones ──────────────────────────────────────
+    section(console, "ACTUALIZACIONES")
+    u = result.updates
+    if u:
+        grid = Table.grid(padding=(0, 3))
+        grid.add_column(style="muted", no_wrap=True)
+        grid.add_column(style="strong")
+        for key, value in updates_summary(u):
+            alert = (key == "Reinicio pendiente" and value == "Sí")
+            grid.add_row(key, T(value, "accent" if alert else "strong"))
+        console.print(grid)
+        if u["pending"]:
+            table = data_table("ACTUALIZACIÓN PENDIENTE", "TIPO")
+            table.columns[1].no_wrap = True
+            for item in u["pending"][:MAX_LISTED_UPDATES]:
+                urgent = item["kind"] in ("Crítica", "Seguridad")
+                table.add_row(T(item["title"], "soft"), T(item["kind"], "accent" if urgent else "muted"))
+            console.print()
+            console.print(table)
+            extra = len(u["pending"]) - MAX_LISTED_UPDATES
+            if extra > 0:
+                console.print(T(f"  … y {extra} más.", "muted"))
+    else:
+        console.print(T("Sin datos de actualizaciones para este sistema.", "muted"))
 
     render_findings(console, result)
 

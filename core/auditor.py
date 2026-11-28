@@ -7,12 +7,14 @@ formato. Quien los presenta es main.py (pantalla) y core/reporter.py
 (Word y PDF). Así el mismo motor sirve para todo.
 
 Compatible con Windows y Linux (psutil, platform, socket, datetime).
-Las únicas consultas externas son de solo lectura y con argumentos fijos
-(PowerShell Get-CimInstance en Windows, systemctl is-active en Linux).
+Las únicas consultas externas son de solo lectura, sin conexión a Internet
+y con argumentos fijos: PowerShell (Centro de seguridad y Windows Update
+en modo sin conexión) en Windows; systemctl, apt-get -s y dnf -C en Linux.
 """
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import ipaddress
 import json
@@ -133,6 +135,7 @@ class AuditResult:
     ports: list[dict] = field(default_factory=list)
     users: list[dict] = field(default_factory=list)
     protection: list[dict] = field(default_factory=list)
+    updates: dict = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -599,19 +602,30 @@ def _as_list(value: object) -> list[dict]:
     return [value] if isinstance(value, dict) else []
 
 
-def security_center_products() -> dict[str, list[dict]] | None:
-    """Antivirus y cortafuegos registrados en el Centro de seguridad de Windows.
-    None si no se puede consultar (p. ej. Windows Server no lo tiene)."""
+def powershell_json(script: str, timeout: float = 15) -> dict | None:
+    """Ejecuta un script FIJO de PowerShell y devuelve su salida JSON.
+
+    Se pasa con -EncodedCommand (Base64 en UTF-16LE): as\u00ed las comillas del
+    script no se rompen al pasar por la l\u00ednea de comandos de Windows.
+    """
     if not POWERSHELL.is_file():
         return None
-    res = run_readonly([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command", SECURITY_CENTER_QUERY])
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    res = run_readonly([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], timeout)
     if not res or res[0] != 0:
         return None
     try:
         data = json.loads(res[1].strip().lstrip("\ufeff") or "{}")
     except json.JSONDecodeError:
         return None
-    if not isinstance(data, dict):
+    return data if isinstance(data, dict) else None
+
+
+def security_center_products() -> dict[str, list[dict]] | None:
+    """Antivirus y cortafuegos registrados en el Centro de seguridad de Windows.
+    None si no se puede consultar (p. ej. Windows Server no lo tiene)."""
+    data = powershell_json(SECURITY_CENTER_QUERY)
+    if data is None:
         return None
     products: dict[str, list[dict]] = {"av": [], "fw": []}
     for key in products:
@@ -753,6 +767,233 @@ def check_protection(result: AuditResult) -> None:
 
 
 # ════════════════════════════════════════════════════════════════════
+#  Módulo 7 · Actualizaciones pendientes
+# ════════════════════════════════════════════════════════════════════
+# Microsoft publica parches cada mes («Patch Tuesday»): pasar de 40 días
+# sin parchear significa haberse saltado al menos uno.
+PATCH_WARN_DAYS = 40
+PATCH_CRIT_DAYS = 90
+MAX_LISTED_UPDATES = 15
+
+# Categorías de Windows Update (identificadores fijos, no dependen del idioma)
+WU_CAT_SECURITY = "0fa1201d-4330-4fa8-8ae9-b877473b6441"
+WU_CAT_CRITICAL = "e6cf1350-c01b-414d-a61f-263d14d133b4"
+WU_CAT_DEFINITIONS = "e0789628-ce08-4437-be74-2495b842f43b"
+
+# Online=$false: usa la caché de la última búsqueda de Windows Update.
+# No conecta a Internet y tarda segundos, no minutos.
+WINDOWS_UPDATE_QUERY = r"""
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$out = @{ pending = @(); hotfix = $null; kb = $null; error = $null }
+try {
+    $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+    $searcher.Online = $false
+    $found = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+    $out.pending = @($found.Updates | ForEach-Object {
+        @{ title = $_.Title; severity = [string]$_.MsrcSeverity
+           categories = @($_.Categories | ForEach-Object { $_.CategoryID }) }
+    })
+} catch { $out.error = $_.Exception.Message }
+try {
+    $last = Get-CimInstance Win32_QuickFixEngineering | Where-Object InstalledOn |
+            Sort-Object InstalledOn -Descending | Select-Object -First 1
+    if ($last) { $out.hotfix = ([datetime]$last.InstalledOn).ToString('yyyy-MM-dd'); $out.kb = $last.HotFixID }
+} catch { }
+$out | ConvertTo-Json -Depth 4 -Compress
+"""
+
+WIN_REBOOT_KEYS = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+)
+
+
+def _reg_key_exists(path: str) -> bool:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path):
+            return True
+    except OSError:
+        return False
+
+
+def classify_windows_update(item: dict) -> str:
+    categories = {str(c).lower() for c in _as_list_str(item.get("categories"))}
+    severity = str(item.get("severity") or "")
+    if WU_CAT_DEFINITIONS in categories:
+        return "Definiciones"
+    if severity == "Critical":
+        return "Crítica"
+    if WU_CAT_SECURITY in categories or severity in ("Important", "Moderate", "Low"):
+        return "Seguridad"
+    if WU_CAT_CRITICAL in categories:
+        return "Crítica"
+    return "Otra"
+
+
+def _as_list_str(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [str(value)] if value else []
+
+
+def _updates_windows() -> dict:
+    data = powershell_json(WINDOWS_UPDATE_QUERY, timeout=90)
+    info: dict = {
+        "source": "Windows Update (caché de la última búsqueda)",
+        "available": data is not None and not data.get("error"),
+        "pending": [],
+        "last_patch": None,
+        "last_patch_id": "",
+        "reboot_required": any(_reg_key_exists(k) for k in WIN_REBOOT_KEYS),
+    }
+    if data is None:
+        return info
+    for item in _as_list(data.get("pending")):
+        info["pending"].append({"title": str(item.get("title") or "—"), "kind": classify_windows_update(item)})
+    if data.get("hotfix"):
+        try:
+            info["last_patch"] = datetime.strptime(str(data["hotfix"]), "%Y-%m-%d")
+            info["last_patch_id"] = str(data.get("kb") or "")
+        except ValueError:
+            pass
+    return info
+
+
+def _mtime(path: str) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(Path(path).stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _updates_linux() -> dict:
+    info: dict = {
+        "source": "",
+        "available": False,
+        "pending": [],
+        "last_patch": None,
+        "last_patch_id": "",
+        "reboot_required": Path("/var/run/reboot-required").exists(),
+    }
+    apt_get, dnf = shutil.which("apt-get"), shutil.which("dnf")
+    if apt_get:
+        # -s = simulación: no instala nada y no necesita root.
+        info["source"] = "APT (simulación con apt-get -s, sin descargar)"
+        res = run_readonly([apt_get, "-s", "-o", "Debug::NoLocking=1", "upgrade"], timeout=60)
+        if res and res[0] == 0:
+            info["available"] = True
+            for line in res[1].splitlines():
+                if line.startswith("Inst "):
+                    name = line.split()[1]
+                    info["pending"].append({"title": name, "kind": "Seguridad" if "-security" in line else "Otra"})
+        info["last_patch"] = _mtime("/var/log/apt/history.log")
+    elif dnf:
+        # -C = solo caché local: no se conecta a los repositorios.
+        info["source"] = "DNF (caché local con dnf -C)"
+        res = run_readonly([dnf, "-C", "-q", "check-update"], timeout=60)
+        if res and res[0] in (0, 100):  # 100 = hay actualizaciones
+            info["available"] = True
+            sec = run_readonly([dnf, "-C", "-q", "updateinfo", "list", "--security"], timeout=60)
+            security_pkgs = {line.split()[-1] for line in (sec[1].splitlines() if sec else []) if line.strip()}
+            for line in res[1].splitlines():
+                parts = line.split()
+                if len(parts) == 3 and "." in parts[0]:
+                    pkg = parts[0].rsplit(".", 1)[0]
+                    is_sec = any(p.startswith(pkg + "-") for p in security_pkgs)
+                    info["pending"].append({"title": parts[0], "kind": "Seguridad" if is_sec else "Otra"})
+        info["last_patch"] = _mtime("/var/lib/dnf/history.sqlite")
+    return info
+
+
+def updates_summary(info: dict) -> list[tuple[str, str]]:
+    """Resumen clave/valor del módulo, común para pantalla e informes."""
+    if not info:
+        return []
+    pending = [u for u in info["pending"] if u["kind"] != "Definiciones"]
+    urgent = sum(1 for u in pending if u["kind"] in ("Crítica", "Seguridad"))
+    definitions = len(info["pending"]) - len(pending)
+    pending_text = f"{len(pending)} ({urgent} de seguridad o críticas)"
+    if definitions:
+        pending_text += f" + {definitions} de firmas de antivirus"
+    last = info["last_patch"]
+    if last:
+        kb = f" · {info['last_patch_id']}" if info["last_patch_id"] else ""
+        last_text = f"{last:%d/%m/%Y}{kb} (hace {(datetime.now() - last).days} días)"
+    else:
+        last_text = "Desconocido"
+    return [
+        ("Origen", info["source"] or "—"),
+        ("Pendientes", pending_text if info["available"] else "No consultado"),
+        ("Último parche del sistema", last_text),
+        ("Reinicio pendiente", "Sí" if info["reboot_required"] else "No"),
+    ]
+
+
+def check_updates(result: AuditResult) -> None:
+    if os.name == "nt":
+        info = _updates_windows()
+    elif sys.platform.startswith("linux"):
+        info = _updates_linux()
+    else:
+        result.add(INFO, "Actualizaciones", "Comprobación no disponible en este sistema", platform.system())
+        return
+    result.updates = info
+
+    if not info["available"]:
+        result.add(
+            INFO, "Actualizaciones", "No se pudo consultar las actualizaciones pendientes",
+            f"Origen: {info['source'] or 'gestor de paquetes no reconocido'}.",
+            "Compruébalo manualmente: Configuración → Windows Update, o «apt list --upgradable» / «dnf check-update».",
+        )
+
+    pending = [u for u in info["pending"] if u["kind"] != "Definiciones"]  # las firmas las evalúa el módulo de antivirus
+    critical = [u for u in pending if u["kind"] == "Crítica"]
+    security = [u for u in pending if u["kind"] == "Seguridad"]
+    others = [u for u in pending if u["kind"] == "Otra"]
+    recommendation = ("Instálalas cuanto antes: Configuración → Windows Update → Buscar actualizaciones."
+                      if os.name == "nt" else
+                      "Instálalas cuanto antes: «sudo apt update && sudo apt upgrade» o «sudo dnf upgrade».")
+
+    if critical:
+        result.add(CRITICAL, "Actualizaciones", f"{len(critical)} actualización(es) crítica(s) pendiente(s)",
+                   "; ".join(u["title"] for u in critical[:3]) + ("…" if len(critical) > 3 else ""),
+                   recommendation + " Corrigen fallos que se están explotando o son muy graves.")
+    if security:
+        result.add(WARNING, "Actualizaciones", f"{len(security)} actualización(es) de seguridad pendiente(s)",
+                   "; ".join(u["title"] for u in security[:3]) + ("…" if len(security) > 3 else ""),
+                   recommendation)
+    if others:
+        result.add(INFO, "Actualizaciones", f"{len(others)} actualización(es) no de seguridad pendiente(s)",
+                   "Mejoras, controladores o paquetes sin parche de seguridad.",
+                   "Instálalas cuando puedas; no son urgentes.")
+    if info["available"] and not pending:
+        result.add(OK, "Actualizaciones", "Sin actualizaciones pendientes",
+                   f"Según {info['source']}. Si hace tiempo que no se busca, puede haber novedades.")
+
+    if info["reboot_required"]:
+        result.add(WARNING, "Actualizaciones", "Reinicio pendiente para terminar de actualizar",
+                   "Hay actualizaciones instaladas que no protegen hasta que el equipo se reinicia.",
+                   "Reinicia el equipo en cuanto puedas (en Windows, usa «Reiniciar», no «Apagar»).")
+
+    last = info["last_patch"]
+    if last:
+        days = (datetime.now() - last).days
+        label = f" ({info['last_patch_id']})" if info["last_patch_id"] else ""
+        detail = f"Último parche del sistema: {last:%d/%m/%Y}{label}, hace {days} días."
+        if days > PATCH_CRIT_DAYS:
+            result.add(CRITICAL, "Actualizaciones", f"Sin parchear el sistema desde hace {days} días", detail,
+                       "El sistema acumula vulnerabilidades conocidas. " + recommendation)
+        elif days > PATCH_WARN_DAYS:
+            result.add(WARNING, "Actualizaciones", f"Sin parchear el sistema desde hace {days} días", detail,
+                       "Se ha saltado al menos un ciclo mensual de parches. " + recommendation)
+        else:
+            result.add(OK, "Actualizaciones", "Sistema parcheado recientemente", detail)
+
+
+# ════════════════════════════════════════════════════════════════════
 #  Orquestador
 # ════════════════════════════════════════════════════════════════════
 def run_audit(
@@ -770,6 +1011,7 @@ def run_audit(
         ("puertos en escucha", lambda: check_ports(result, sensitive_ports)),
         ("usuarios con sesión", lambda: check_users(result)),
         ("cortafuegos y antivirus", lambda: check_protection(result)),
+        ("actualizaciones pendientes", lambda: check_updates(result)),
     ]
     for label, step in steps:
         if progress:
